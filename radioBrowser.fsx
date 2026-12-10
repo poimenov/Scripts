@@ -6,6 +6,7 @@
 #r "nuget: Avalonia.FuncUI, 1.5.2"
 #r "nuget: FluentIcons.Avalonia, 2.0.321"
 #r "nuget: LibVLCSharp"
+#r "nuget: VideoLAN.LibVLC.Windows"
 #r "nuget: RadioBrowser"
 #r "nuget: AsyncImageLoader.Avalonia, 3.7.0"
 #r "nuget: PSC.CSharp.Library.CountryData"
@@ -16,6 +17,7 @@
 
 open System
 open System.IO
+open System.Net.Http
 open Avalonia
 open Avalonia.Controls
 open Avalonia.FuncUI
@@ -106,6 +108,54 @@ module AutoCompleteBox =
             AttrBuilder<'t>
                 .CreateProperty<IEnumerable>(AutoCompleteBox.ItemsSourceProperty, value, ValueNone)
 
+module EmbeddedAssets =
+    let defaultRadioSvg =
+        """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <rect x="6" y="18" width="52" height="38" rx="6" fill="#2D323B" stroke="#7A869A" stroke-width="3"/>
+  <line x1="16" y1="18" x2="48" y2="6" stroke="#7A869A" stroke-width="3" stroke-linecap="round"/>
+  <circle cx="22" cy="37" r="10" fill="#1E2229" stroke="#4C9AFF" stroke-width="3"/>
+  <circle cx="22" cy="37" r="3" fill="#4C9AFF"/>
+  <rect x="38" y="28" width="14" height="5" rx="2" fill="#4C9AFF"/>
+  <line x1="38" y1="39" x2="52" y2="39" stroke="#7A869A" stroke-width="2.5" stroke-linecap="round"/>
+  <line x1="38" y1="45" x2="52" y2="45" stroke="#7A869A" stroke-width="2.5" stroke-linecap="round"/>
+</svg>"""
+
+    let createDefaultRadioImage () : IImage =
+        let svgImage = new SvgImage()
+        svgImage.Source <- SvgSource.LoadFromSvg defaultRadioSvg
+        svgImage :> IImage
+
+    let createWindowIcon () : WindowIcon =
+        let iconPath = Path.Combine(__SOURCE_DIRECTORY__, "img", "Fsharp_logo.png")
+        if File.Exists iconPath then
+            new WindowIcon(new Bitmap(iconPath))
+        else
+            let svgImage = createDefaultRadioImage ()
+            let rtb = new RenderTargetBitmap(PixelSize(64, 64), Vector(96.0, 96.0))
+            use ctx = rtb.CreateDrawingContext()
+            svgImage.Draw(ctx, Rect(0.0, 0.0, 64.0, 64.0), Rect(0.0, 0.0, 64.0, 64.0))
+            new WindowIcon(rtb)
+
+module Services =
+    let client = lazy (new RadioBrowserClient())
+    let httpClient = lazy (new HttpClient(Timeout = TimeSpan.FromSeconds(5.0)))
+
+    let libVlc =
+        lazy
+            (Core.Initialize()
+             let vlcArgs =
+                 if RuntimeInformation.IsOSPlatform OSPlatform.Linux then
+                     [| "--network-caching=3000"; "--aout=alsa,pulse" |]
+                 else
+                     [| "--network-caching=3000" |]
+             new LibVLC(vlcArgs))
+
+    let countryHelper = lazy (new CountryHelper())
+    let defaultRadioImg = lazy (EmbeddedAssets.createDefaultRadioImage ())
+
+    let imageCache = Collections.Concurrent.ConcurrentDictionary<string, IImage>()
+    let flagCache = Collections.Concurrent.ConcurrentDictionary<string, IImage>()
+
 [<AbstractClass; Sealed>]
 type Views =
 
@@ -119,23 +169,40 @@ type Views =
 
             let selectedItem = ctx.useState<Option<Station>> None
             let selectedCountry = ctx.useState<Option<NameAndCount>> None
-            let searchButtonEnabled = ctx.useState true
             let playEnabled = ctx.useState false
             let isPlaying = ctx.useState false
+            let isStartingPlay = ctx.useState false
             let searchText = ctx.useState ""
             let selectedTag = ctx.useState ""
             let nowPlaying = ctx.useState<string option> None
             let volume = ctx.useState 50
-            let scrollEnabled = ctx.useState true
             let isLoading = ctx.useState false
-            let client = ctx.useState(new RadioBrowserClient()) 
-            //https://wiki.videolan.org/VLC_command-line_help/
-            let libVlc =
-                ctx.useState (new LibVLC [| "--network-caching=3000"; "--sout-livehttp-caching" |])
 
-            let countryHelper = ctx.useState (new CountryHelper())
+            let scrollEnabledRef: bool ref = ref true
+            let isLoadingRef: bool ref = ref false
+            let searchVersionRef: int ref = ref 0
+            let playRequestVersionRef: int ref = ref 0
+            let isPlayingRef: bool ref = ref false
+            let currentMediaRef: Media option ref = ref None
+            let trackedMediasRef: Media list ref = ref []
+            let metaSubscriptionsRef: IDisposable list ref = ref []
+            let scrollHookedRef: bool ref = ref false
+            let playLock = obj ()
+
+            let client = Services.client.Value
+            let libVlc = Services.libVlc.Value
+            let countryHelper = Services.countryHelper.Value
+            let defaultRadioImg = Services.defaultRadioImg.Value
 
             let chunk = 100u
+
+            let setLoadingState (loading: bool) =
+                isLoadingRef.Value <- loading
+                isLoading.Set loading
+
+            let setPlayingState (playing: bool) =
+                isPlayingRef.Value <- playing
+                isPlaying.Set playing
 
             let getPlatform =
                 if RuntimeInformation.IsOSPlatform OSPlatform.Windows then
@@ -147,23 +214,28 @@ type Views =
                 else
                     Unknown
 
-            let runCommand (command: string, arguments: string) =
-                let psi = new ProcessStartInfo(command)
-                psi.RedirectStandardOutput <- false
-                psi.UseShellExecute <- false
-                psi.CreateNoWindow <- false
-                psi.Arguments <- arguments
-
-                let p = new Process()
-                p.StartInfo <- psi
-                p.Start() |> ignore
-
             let openUrl (url: string) =
-                match getPlatform with
-                | Windows -> runCommand ("cmd", $"/c start {url}")
-                | Linux -> runCommand ("xdg-open", url)
-                | MacOS -> runCommand ("open", url)
-                | _ -> ()
+                try
+                    match getPlatform with
+                    | Linux ->
+                        let psi = new ProcessStartInfo("xdg-open", url)
+                        psi.UseShellExecute <- false
+                        psi.RedirectStandardOutput <- true
+                        psi.RedirectStandardError <- true
+                        Process.Start(psi) |> ignore
+                    | MacOS ->
+                        let psi = new ProcessStartInfo("open", url)
+                        psi.UseShellExecute <- false
+                        Process.Start(psi) |> ignore
+                    | _ ->
+                        let psi = new ProcessStartInfo(url)
+                        psi.UseShellExecute <- true
+                        Process.Start(psi) |> ignore
+                with _ ->
+                    if getPlatform = Windows then
+                        let psi = new ProcessStartInfo("cmd", $"/c start \"\" \"{url}\"")
+                        psi.UseShellExecute <- false
+                        Process.Start(psi) |> ignore
 
             let searchInYoutube (searchText: string option) =
                 match searchText with
@@ -174,7 +246,6 @@ type Views =
                         + System.Web.HttpUtility.UrlEncode s
                     )
 
-
             let convert (item: StationInfo, isFavorite: bool) =
                 let imageUrl =
                     if item.Favicon <> null then
@@ -182,8 +253,17 @@ type Views =
                     else
                         null
 
-                let languages = item.Language |> String.concat ", "
-                let tags = item.Tags |> String.concat ", "
+                let languages =
+                    if item.Language <> null then
+                        item.Language |> String.concat ", "
+                    else
+                        ""
+
+                let tags =
+                    if item.Tags <> null then
+                        item.Tags |> String.concat ", "
+                    else
+                        ""
 
                 new Station(
                     item.StationUuid,
@@ -198,11 +278,6 @@ type Views =
                     isFavorite
                 )
 
-            let getDefaultStations =
-                async {
-                    return! client.Current.Stations.GetByVotesAsync chunk |> Async.AwaitTask
-                }
-
             let favoritesPath = Path.Combine(__SOURCE_DIRECTORY__, "favorites.json")
             let countriesPath = Path.Combine(__SOURCE_DIRECTORY__, "countries.json")
 
@@ -210,12 +285,10 @@ type Views =
                 async {
                     if File.Exists favoritesPath then
                         let! jsonFavorites = File.ReadAllTextAsync favoritesPath |> Async.AwaitTask
-
                         let favorites = JsonSerializer.Deserialize<Station list> jsonFavorites
-
                         return favorites
                     else
-                        return Seq.empty |> Seq.toList
+                        return []
                 }
 
             let getCountries =
@@ -225,42 +298,189 @@ type Views =
                         let countries = JsonSerializer.Deserialize<NameAndCount list> jsonCountries
                         return countries |> List.toSeq
                     else
-                        let client = RadioBrowserClient()
                         let! countryCodes = client.Lists.GetCountriesCodesAsync() |> Async.AwaitTask
 
                         let codes =
-                            countryHelper.Current.GetCountryData()
+                            countryHelper.GetCountryData()
                             |> Seq.map (fun x -> x.CountryShortCode)
                             |> Set.ofSeq
 
-                        let result = countryCodes |> Seq.filter (fun x -> codes.Contains x.Name) |> Seq.sortByDescending (fun x -> x.Stationcount)
+                        let result =
+                            countryCodes
+                            |> Seq.filter (fun x -> codes.Contains x.Name)
+                            |> Seq.sortByDescending (fun x -> x.Stationcount)
+
                         let empty = new NameAndCount()
                         empty.Name <- ""
                         empty.Stationcount <- 0u
                         return result |> Seq.insertAt 0 empty
                 }
 
-            let getPlayer =
-                let _player = new MediaPlayer(libVlc.Current)
-                _player.Volume <- volume.Current
+            let resolveDirectStreamUrl (uri: Uri) =
+                async {
+                    try
+                        let lower = uri.AbsoluteUri.ToLowerInvariant()
+                        if lower.EndsWith(".m3u") || lower.EndsWith(".m3u8") || lower.EndsWith(".pls") then
+                            let! content = Services.httpClient.Value.GetStringAsync(uri) |> Async.AwaitTask
+                            let lines =
+                                content.Split([| '\r'; '\n' |], StringSplitOptions.RemoveEmptyEntries)
+                                |> Array.map (fun l -> l.Trim())
 
-                _player.EncounteredError.Add(fun _ ->
-                    printfn "EncounteredError"
-                    _player.Stop()
-                    _player.Media.Dispose()
-                    _player.Media <- null)
+                            if lower.EndsWith(".pls") then
+                                let fileLine =
+                                    lines
+                                    |> Array.tryFind (fun l -> l.StartsWith("File1=", StringComparison.OrdinalIgnoreCase))
+                                match fileLine with
+                                | Some line ->
+                                    let target = line.Substring(6).Trim()
+                                    let mutable parsed = null
+                                    if Uri.TryCreate(target, UriKind.Absolute, &parsed) then
+                                        return parsed
+                                    else
+                                        return uri
+                                | None -> return uri
+                            else
+                                let streamLine =
+                                    lines
+                                    |> Array.tryFind (fun l ->
+                                        not (l.StartsWith("#"))
+                                        && (l.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
+                                            || l.StartsWith("https://", StringComparison.OrdinalIgnoreCase)))
+                                match streamLine with
+                                | Some line ->
+                                    let mutable parsed = null
+                                    if Uri.TryCreate(line, UriKind.Absolute, &parsed) then
+                                        return parsed
+                                    else
+                                        return uri
+                                | None -> return uri
+                        else
+                            return uri
+                    with _ ->
+                        return uri
+                }
 
-                _player.Playing.Add(fun _ ->
-                    isPlaying.Set true
-                    playEnabled.Set true)
+            let updateNowPlayingFromMedia (m: Media) =
+                try
+                    if m <> null then
+                        let np = m.Meta MetadataType.NowPlaying
+                        let artist = m.Meta MetadataType.Artist
+                        let title = m.Meta MetadataType.Title
+                        let stationName =
+                            match selectedItem.Current with
+                            | Some s -> s.Name.Trim()
+                            | None -> ""
 
-                _player.Stopped.Add(fun _ ->
-                    isPlaying.Set false
-                    playEnabled.Set true)
+                        let candidate =
+                            if not (String.IsNullOrWhiteSpace np) then
+                                Some(np.Trim())
+                            elif not (String.IsNullOrWhiteSpace artist) && not (String.IsNullOrWhiteSpace title) then
+                                Some($"{artist.Trim()} - {title.Trim()}")
+                            elif not (String.IsNullOrWhiteSpace title) then
+                                let t = title.Trim()
+                                if not (String.Equals(t, stationName, StringComparison.OrdinalIgnoreCase))
+                                   && (t.Contains(" - ") || t.Contains(" – "))
+                                then
+                                    Some t
+                                else
+                                    None
+                            else
+                                None
 
-                _player
+                        match candidate with
+                        | Some trackText when nowPlaying.Current <> Some trackText ->
+                            Dispatcher.UIThread.Post(fun () -> nowPlaying.Set(Some trackText))
+                        | _ -> ()
+                with _ -> ()
 
-            let player = ctx.useState getPlayer
+            let rec attachMediaHandlers (media: Media) =
+                if media <> null then
+                    let alreadyTracked =
+                        trackedMediasRef.Value
+                        |> List.exists (fun x -> obj.ReferenceEquals(x, media))
+
+                    if not alreadyTracked then
+                        trackedMediasRef.Value <- media :: trackedMediasRef.Value
+
+                        let metaSub =
+                            media.MetaChanged.Subscribe(fun e ->
+                                if e.MetadataType = MetadataType.NowPlaying
+                                   || e.MetadataType = MetadataType.Title
+                                   || e.MetadataType = MetadataType.Artist
+                                then
+                                    updateNowPlayingFromMedia media
+                                    let v = media.Meta e.MetadataType
+                                    if not (String.IsNullOrWhiteSpace v) then
+                                        printfn $"{e.MetadataType}: {v}")
+
+                        let subItemSub =
+                            media.SubItemAdded.Subscribe(fun e ->
+                                if e.SubItem <> null then
+                                    attachMediaHandlers e.SubItem)
+
+                        metaSubscriptionsRef.Value <- metaSub :: subItemSub :: metaSubscriptionsRef.Value
+
+                        try
+                            for i in 0 .. media.SubItems.Count - 1 do
+                                attachMediaHandlers (media.SubItems.Item(i))
+                        with _ -> ()
+
+                        updateNowPlayingFromMedia media
+
+            let releaseMedia () =
+                for sub in metaSubscriptionsRef.Value do
+                    try
+                        sub.Dispose()
+                    with _ -> ()
+                metaSubscriptionsRef.Value <- []
+                trackedMediasRef.Value <- []
+
+                match currentMediaRef.Value with
+                | Some m ->
+                    currentMediaRef.Value <- None
+                    try
+                        m.Dispose()
+                    with _ -> ()
+                | None -> ()
+
+            let player =
+                ctx.useState (
+                    let _player = new MediaPlayer(libVlc)
+                    _player.Volume <- volume.Current
+
+                    _player.MediaChanged.Add(fun e ->
+                        if e.Media <> null then
+                            attachMediaHandlers e.Media)
+
+                    _player.EncounteredError.Add(fun _ ->
+                        printfn "EncounteredError"
+                        Dispatcher.UIThread.Post(fun () ->
+                            setPlayingState false
+                            isStartingPlay.Set false
+                            playEnabled.Set(selectedItem.Current.IsSome)))
+
+                    _player.Playing.Add(fun _ ->
+                        if _player.Media <> null then
+                            attachMediaHandlers _player.Media
+                        Dispatcher.UIThread.Post(fun () ->
+                            setPlayingState true
+                            isStartingPlay.Set false
+                            playEnabled.Set true))
+
+                    _player.Stopped.Add(fun _ ->
+                        Dispatcher.UIThread.Post(fun () ->
+                            setPlayingState false
+                            isStartingPlay.Set false
+                            playEnabled.Set(selectedItem.Current.IsSome)))
+
+                    _player)
+
+            let stopAndReleasePlayer () =
+                lock playLock (fun () ->
+                    try
+                        player.Current.Stop()
+                    with _ -> ()
+                    releaseMedia ())
 
             let isStationFavorite (item: Station) =
                 favItems.Current |> Seq.exists (fun x -> x.Id = item.Id)
@@ -270,65 +490,22 @@ type Views =
                 | None -> false
                 | Some item -> isStationFavorite item
 
-            ctx.useEffect (
-                handler =
-                    (fun _ ->
-                        ctx.control.Unloaded.Add(fun _ ->
-                            let favText =
-                                favItems.Current |> Seq.toList |> JsonSerializer.Serialize<Station list>
+            let hasActiveFilters () =
+                let hasName = not (String.IsNullOrWhiteSpace searchText.Current)
+                let hasTag = not (String.IsNullOrWhiteSpace selectedTag.Current)
+                let hasCountry =
+                    selectedCountry.Current.IsSome
+                    && selectedCountry.Current.Value.Stationcount > 0u
+                hasName || hasTag || hasCountry
 
-                            File.WriteAllText(favoritesPath, favText)
-
-                            if countries.Current.Count > 0 then
-                                let countriesText =
-                                    countries.Current |> Seq.toList |> JsonSerializer.Serialize<NameAndCount list>
-
-                                File.WriteAllText(countriesPath, countriesText)
-
-                            player.Current.Stop()
-                            player.Current.Dispose()
-                            libVlc.Current.Dispose())
-
-                        Core.Initialize()
-
-                        Async.StartWithContinuations(
-                            getFavStations,
-                            (fun stations ->
-                                stations |> Seq.iter (fun x -> favItems.Current.Add x)
-
-                                Async.StartWithContinuations(
-                                    getDefaultStations,
-                                    (fun stations ->
-                                        Dispatcher.UIThread.Post(fun () ->
-                                            stations
-                                            |> Seq.iter (fun x ->
-                                                let item = convert (x, false)
-                                                item.IsFavorite <- isStationFavorite item
-                                                items.Current.Add(item)))
-                                    ),
-                                    (fun ex -> printfn "getDefaultStations: %A" ex),
-                                    (fun _ -> ())
-                                )),
-                            (fun ex -> printfn "getFavStations: %A" ex),
-                            (fun _ -> ())
-                        )
-
-                        Async.StartWithContinuations(
-                            getCountries,
-                            (fun _countries -> _countries |> Seq.iter (fun x -> countries.Current.Add x)),
-                            (fun ex -> printfn "getCountries: %A" ex),
-                            (fun _ -> ())
-                        )
-                        ),
-                triggers = [ EffectTrigger.AfterInit ]
-            )
-
-            let getSearchOptions (offset: Nullable<uint32>) =
+            let getSearchOptions (offset: uint32) =
                 let opt = new AdvancedSearchOptions()
                 opt.Limit <- chunk
-                opt.Offset <- offset
+                opt.Offset <- Nullable.op_Implicit offset
+                opt.Order <- "votes"
+                opt.Reverse <- Nullable.op_Implicit true
 
-                if not (String.IsNullOrEmpty searchText.Current) then
+                if not (String.IsNullOrWhiteSpace searchText.Current) then
                     opt.Name <- searchText.Current
 
                 if not (String.IsNullOrWhiteSpace selectedTag.Current) then
@@ -340,163 +517,213 @@ type Views =
                     && selectedCountry.Current.Value.Stationcount > 0u
                 then
                     let country =
-                        countryHelper.Current.GetCountryByCode selectedCountry.Current.Value.Name
+                        countryHelper.GetCountryByCode selectedCountry.Current.Value.Name
 
                     opt.Country <- country.CountryName
 
                 opt
 
-            let rec doSearchWithOptions (options: AdvancedSearchOptions) =
+            let fetchStationsPage (offset: uint32, clearBeforeAdd: bool) =
                 async {
-                    try
-                        if scrollEnabled.Current then
-                            let! results = client.Current.Search.AdvancedAsync options |> Async.AwaitTask
+                    let requestVersion =
+                        if clearBeforeAdd then
+                            searchVersionRef.Value <- searchVersionRef.Value + 1
+                            searchVersionRef.Value
+                        else
+                            searchVersionRef.Value
 
-                            Dispatcher.UIThread.Post(fun () ->
+                    Dispatcher.UIThread.Post(fun () ->
+                        setLoadingState true
+                        if clearBeforeAdd then
+                            scrollEnabledRef.Value <- true
+                            if not isPlayingRef.Value && not isStartingPlay.Current then
+                                playEnabled.Set(selectedItem.Current.IsSome)
+                            items.Current.Clear())
+
+                    try
+                        let! results =
+                            if not (hasActiveFilters ()) && offset = 0u then
+                                client.Stations.GetByVotesAsync chunk |> Async.AwaitTask
+                            else
+                                let options = getSearchOptions offset
+                                client.Search.AdvancedAsync options |> Async.AwaitTask
+
+                        Dispatcher.UIThread.Post(fun () ->
+                            if requestVersion = searchVersionRef.Value then
                                 results
                                 |> Seq.iter (fun x ->
                                     let item = convert (x, false)
                                     item.IsFavorite <- isStationFavorite item
                                     items.Current.Add item)
-                                isLoading.Set false 
-                                searchButtonEnabled.Set true                                
+
                                 if results |> Seq.length < Convert.ToInt32 chunk then
-                                    scrollEnabled.Set false
-                            )
+                                    scrollEnabledRef.Value <- false
+
+                                setLoadingState false)
                     with ex ->
-                        printfn "doSearchWithOptions: %A" ex
-                        Dispatcher.UIThread.Post(fun () -> 
-                        isLoading.Set false
-                        searchButtonEnabled.Set true) 
+                        printfn "fetchStationsPage: %A" ex
+                        Dispatcher.UIThread.Post(fun () ->
+                            if requestVersion = searchVersionRef.Value then
+                                setLoadingState false)
                 }
 
+            let doSearch = fetchStationsPage (0u, true)
 
-            let doSearch =
-                async {
-                    searchButtonEnabled.Set false
-                    isLoading.Set false
-                    if not scrollEnabled.Current then
-                        scrollEnabled.Set true
+            ctx.useEffect (
+                handler =
+                    (fun _ ->
+                        let metaTimer =
+                            DispatcherTimer.Run(
+                                Func<bool>(fun () ->
+                                    if player.Current.IsPlaying && player.Current.Media <> null then
+                                        updateNowPlayingFromMedia player.Current.Media
+                                    true),
+                                TimeSpan.FromSeconds(1.0)
+                            )
 
-                    if not isPlaying.Current then
-                        playEnabled.Set false
+                        ctx.control.Unloaded.Add(fun _ ->
+                            metaTimer.Dispose()
+                            try
+                                let favText =
+                                    favItems.Current |> Seq.toList |> JsonSerializer.Serialize<Station list>
+                                File.WriteAllText(favoritesPath, favText)
 
-                    try                        
-                        Dispatcher.UIThread.Post(fun () ->
-                            items.Current.Clear()
+                                if countries.Current.Count > 0 then
+                                    let countriesText =
+                                        countries.Current |> Seq.toList |> JsonSerializer.Serialize<NameAndCount list>
+                                    File.WriteAllText(countriesPath, countriesText)
+                            with ex ->
+                                printfn "Save state error: %A" ex
+
+                            stopAndReleasePlayer ()
+                            player.Current.Dispose()
+                            if Services.libVlc.IsValueCreated then
+                                Services.libVlc.Value.Dispose())
+
+                        Async.StartWithContinuations(
+                            getFavStations,
+                            (fun stations ->
+                                Dispatcher.UIThread.Post(fun () ->
+                                    stations |> Seq.iter (fun x -> favItems.Current.Add x))
+
+                                fetchStationsPage (0u, true) |> Async.Start),
+                            (fun ex ->
+                                printfn "getFavStations: %A" ex
+                                fetchStationsPage (0u, true) |> Async.Start),
+                            (fun _ -> ())
                         )
 
-                        let options = getSearchOptions (Nullable.op_Implicit 0u)
-
-                        if
-                            String.IsNullOrEmpty options.Name
-                            && String.IsNullOrEmpty options.Country
-                            && String.IsNullOrEmpty options.TagList
-                        then
-                            let! results = client.Current.Stations.GetByVotesAsync chunk |> Async.AwaitTask
-
-                            Dispatcher.UIThread.Post(fun () ->
-                                results
-                                |> Seq.iter (fun x ->
-                                    let item = convert (x, false)
-                                    item.IsFavorite <- isStationFavorite item
-                                    items.Current.Add item)
-                                searchButtonEnabled.Set true
-                            )                            
-                        else 
-                            doSearchWithOptions options |> Async.Start
-                        
-                    with ex ->
-                        printfn "doSearch: %A" ex                    
-                }
+                        Async.StartWithContinuations(
+                            getCountries,
+                            (fun _countries ->
+                                Dispatcher.UIThread.Post(fun () ->
+                                    _countries |> Seq.iter (fun x -> countries.Current.Add x))),
+                            (fun ex -> printfn "getCountries: %A" ex),
+                            (fun _ -> ())
+                        )),
+                triggers = [ EffectTrigger.AfterInit ]
+            )
 
             let play =
                 async {
                     match selectedItem.Current with
                     | None -> ()
                     | Some track ->
-                        playEnabled.Set false
+                        playRequestVersionRef.Value <- playRequestVersionRef.Value + 1
+                        let reqVer = playRequestVersionRef.Value
+
+                        Dispatcher.UIThread.Post(fun () ->
+                            isStartingPlay.Set true
+                            playEnabled.Set false
+                            nowPlaying.Set None)
 
                         try
-                            nowPlaying.Set None
-                            let media = new Media(libVlc.Current, selectedItem.Current.Value.Url)
-                            let! result = media.Parse MediaParseOptions.ParseNetwork |> Async.AwaitTask
+                            let! streamUri = resolveDirectStreamUrl track.Url
 
-                            if result = MediaParsedStatus.Done then
-                                if media.SubItems.Count = 0 then
-                                    player.Current.Play media |> ignore
-                                else
-                                    player.Current.Play(media.SubItems.Item(0)) |> ignore
+                            if reqVer = playRequestVersionRef.Value then
+                                let started =
+                                    lock playLock (fun () ->
+                                        try
+                                            player.Current.Stop()
+                                        with _ -> ()
 
-                                printfn "Playing Url: %A" player.Current.Media.Mrl
+                                        releaseMedia ()
 
-                                media.MetaChanged.Add(fun e ->
-                                    if e.MetadataType = MetadataType.NowPlaying then
-                                        nowPlaying.Set(Some(media.Meta e.MetadataType))
+                                        let media = new Media(libVlc, streamUri)
+                                        currentMediaRef.Value <- Some media
+                                        attachMediaHandlers media
+                                        player.Current.Play media)
 
-                                    printfn $"{e.MetadataType}: {media.Meta e.MetadataType}")
-                            else
-                                playEnabled.Set true
-                                printfn "Url: %A MediaParseStatus: %A" selectedItem.Current.Value.Url result
+                                printfn "Playing Url: %A (started=%b)" streamUri started
+
+                                if not started then
+                                    Dispatcher.UIThread.Post(fun () ->
+                                        isStartingPlay.Set false
+                                        playEnabled.Set true)
                         with ex ->
-                            printfn "%A" ex
+                            printfn "Play error: %A" ex
+                            Dispatcher.UIThread.Post(fun () ->
+                                isStartingPlay.Set false
+                                playEnabled.Set true)
                 }
 
             let playStop =
                 async {
-                    if player.Current.IsPlaying then
-                        playEnabled.Set false
-                        player.Current.Stop()
-                        player.Current.Media.Dispose()
-                        player.Current.Media <- null
+                    if isPlayingRef.Value || isStartingPlay.Current || player.Current.IsPlaying then
+                        playRequestVersionRef.Value <- playRequestVersionRef.Value + 1
+                        Dispatcher.UIThread.Post(fun () ->
+                            isStartingPlay.Set false
+                            setPlayingState false
+                            playEnabled.Set false
+                            nowPlaying.Set None)
+                        stopAndReleasePlayer ()
+                        Dispatcher.UIThread.Post(fun () ->
+                            playEnabled.Set(selectedItem.Current.IsSome))
                     else
-                        play |> Async.Start
+                        do! play
                 }
 
             let getSvgImageBycountryCode (countryCode: string) =
-                let svgStart =
-                    "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" id=\"flag-icons-ad\" viewBox=\"0 0 640 480\">"
+                let key = if String.IsNullOrEmpty countryCode then "" else countryCode.ToUpperInvariant()
+                Services.flagCache.GetOrAdd(
+                    key,
+                    fun code ->
+                        let svgStart =
+                            "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" id=\"flag-icons-ad\" viewBox=\"0 0 640 480\">"
+                        let svgEnd = "</svg>"
+                        let xml =
+                            if not (String.IsNullOrEmpty code) then
+                                svgStart
+                                + countryHelper.GetFlagByCountryCode(code, SVGImages.FlagType.Wide)
+                                + svgEnd
+                            else
+                                svgStart + svgEnd
 
-                let svgEnd = "</svg>"
-
-                let xml =
-                    if countryCode <> String.Empty then
-                        svgStart
-                        + countryHelper.Current.GetFlagByCountryCode(countryCode, SVGImages.FlagType.Wide)
-                        + svgEnd
-                    else
-                        svgStart + svgEnd
-
-                let svgImage = new SvgImage()
-
-                try
-                    svgImage.Source <- SvgSource.LoadFromSvg xml
-                with ex ->
-                    printfn "countryCode = '%A'" countryCode
-                    printfn "getSvgImageBycountryCode: %A" ex
-
-                svgImage
+                        let svgImage = new SvgImage()
+                        try
+                            svgImage.Source <- SvgSource.LoadFromSvg xml
+                        with ex ->
+                            printfn "countryCode = '%A' getSvgImageBycountryCode: %A" code ex
+                        svgImage :> IImage
+                )
 
             let getItem (item: Station, textWidth: double) =
-                let defaultImg = 
-                    let retVal = new SvgImage()
-                    retVal.Source <- SvgSource.Load(Path.Combine("img","radio.svg"), Uri __SOURCE_DIRECTORY__)
-                    retVal :> IImage
-
-                let img : Async<IImage> =
-                    async {
-                        if String.IsNullOrWhiteSpace item.ImageUrl then
-                            return defaultImg 
-                        else
-                            let! image = ImageLoader.AsyncImageLoader.ProvideImageAsync item.ImageUrl |> Async.AwaitTask
-                            return image :> IImage
-                    }
+                let cachedImg =
+                    if String.IsNullOrWhiteSpace item.ImageUrl then
+                        Some defaultRadioImg
+                    else
+                        match Services.imageCache.TryGetValue(item.ImageUrl) with
+                        | true, img -> Some img
+                        | false, _ -> None
 
                 let svgImage = getSvgImageBycountryCode item.CountryCode
 
                 let countryName =
-                    if item.CountryCode <> String.Empty then
-                        countryHelper.Current.GetCountryByCode(item.CountryCode).CountryName
+                    if not (String.IsNullOrEmpty item.CountryCode) then
+                        try
+                            countryHelper.GetCountryByCode(item.CountryCode).CountryName
+                        with _ ->
+                            item.CountryCode
                     else
                         String.Empty
 
@@ -512,14 +739,28 @@ type Views =
                                     [ Image.create
                                           [ Image.width 60
                                             Image.height 60
-                                            Image.init (fun x ->
-                                                Async.StartWithContinuations(
-                                                    img,
-                                                    (fun b -> x.Source <- b),
-                                                    (fun _ -> x.Source <- defaultImg),
-                                                    (fun _ -> x.Source <- defaultImg)
-                                                )
-                                                ) ]
+                                            match cachedImg with
+                                            | Some img -> Image.source img
+                                            | None ->
+                                                Image.source defaultRadioImg
+                                                Image.init (fun (x: Image) ->
+                                                    let url = item.ImageUrl
+                                                    let loadAsync =
+                                                        async {
+                                                            let! image = ImageLoader.AsyncImageLoader.ProvideImageAsync url |> Async.AwaitTask
+                                                            if image <> null then
+                                                                let iImg = image :> IImage
+                                                                Services.imageCache.[url] <- iImg
+                                                                return iImg
+                                                            else
+                                                                return defaultRadioImg
+                                                        }
+                                                    Async.StartWithContinuations(
+                                                        loadAsync,
+                                                        (fun b -> Dispatcher.UIThread.Post(fun () -> x.Source <- b)),
+                                                        (fun _ -> ()),
+                                                        (fun _ -> ())
+                                                    )) ]
                                       StackPanel.create
                                           [ StackPanel.orientation Orientation.Vertical
                                             StackPanel.margin 5
@@ -585,14 +826,12 @@ type Views =
 
                 let emptyCountry = new Country()
                 emptyCountry.CountryName <- String.Empty
-
-                emptyCountry.CountryFlag <- countryHelper.Current.GetFlagByCountryCode("ru", SVGImages.FlagType.Square)
-
+                emptyCountry.CountryFlag <- countryHelper.GetFlagByCountryCode("ru", SVGImages.FlagType.Square)
                 emptyCountry.CountryShortCode <- String.Empty
 
                 let country =
                     if item.Stationcount <> 0u then
-                        countryHelper.Current.GetCountryByCode item.Name
+                        countryHelper.GetCountryByCode item.Name
                     else
                         emptyCountry
 
@@ -635,8 +874,7 @@ type Views =
                                        | null -> None
                                        | :? NameAndCount as i -> Some i
                                        | _ -> failwith "Something went horribly wrong!")
-                                      |> selectedCountry.Set
-                                      ) ]
+                                      |> selectedCountry.Set) ]
                             create
                                 [ Grid.column 1
                                   AutoCompleteBox.margin (1, 4, 4, 4)
@@ -661,29 +899,31 @@ type Views =
                                                       TextBlock.create
                                                           [ TextBlock.text (data.Stationcount.ToString())
                                                             TextBlock.width 50
-                                                            TextBlock.textAlignment TextAlignment.Right ] ] ]
+                                                            TextBlock.textAlignment TextAlignment.Right ] ] ])
+                                  )
+                                  AutoCompleteBox.asyncPopulator (
+                                      Func<string, CancellationToken, Tasks.Task<Collections.Generic.IEnumerable<obj>>>(
+                                          fun text token ->
+                                              async {
+                                                  let! result = client.Lists.GetTagsAsync(text) |> Async.AwaitTask
+                                                  printfn $"Searching for tags: {text}, found {result |> Seq.length} tags"
+
+                                                  return
+                                                      result
+                                                      |> Seq.sortByDescending (fun x -> x.Stationcount)
+                                                      |> Seq.map (fun x -> x :> obj)
+                                              }
+                                              |> Async.StartAsTask
                                       )
                                   )
-                                  AutoCompleteBox.asyncPopulator (Func<string, CancellationToken, Tasks.Task<Collections.Generic.IEnumerable<obj>>>(
-                                      fun text token ->                                          
-                                          async {
-                                              let! result = client.Current.Lists.GetTagsAsync(text) |> Async.AwaitTask
-                                              printfn $"Searching for tags: {text}, found {result |> Seq.length} tags"
-                                              return result 
-                                                |> Seq.sortByDescending (fun x -> x.Stationcount) 
-                                                |> Seq.map (fun x -> x :> obj)
-                                          }
-                                          |> Async.StartAsTask
-                                  ))
                                   AutoCompleteBox.valueMemberBinding (Data.Binding "Name")
                                   AutoCompleteBox.onSelectedItemChanged (fun item ->
                                       match item with
                                       | null -> selectedTag.Set ""
                                       | :? NameAndCount as tagItem ->
-                                              printfn $"selectedTag = {tagItem.Name}"
-                                              selectedTag.Set tagItem.Name
-                                      | _ -> failwith "Something went horribly wrong!"                                    
-                                  )
+                                          printfn $"selectedTag = {tagItem.Name}"
+                                          selectedTag.Set tagItem.Name
+                                      | _ -> failwith "Something went horribly wrong!")
                                   AutoCompleteBox.watermark "Station Tag" ]
                             TextBox.create
                                 [ Grid.column 2
@@ -693,12 +933,11 @@ type Views =
                                   TextBox.verticalAlignment VerticalAlignment.Stretch
                                   TextBox.onKeyDown (fun e ->
                                       if e.Key = Key.Enter then
-                                          if searchButtonEnabled.Current then
-                                              Async.StartImmediate doSearch
-                                      )
+                                          if not isLoading.Current then
+                                              Async.Start doSearch)
                                   TextBox.onTextChanged (fun e ->
-                                      searchText.Set(e.Trim())
-                                      ) ]
+                                      let trimmed = if isNull e then "" else e.Trim()
+                                      searchText.Set trimmed) ]
                             Button.create
                                 [ Grid.column 3
                                   Button.margin 4
@@ -709,7 +948,7 @@ type Views =
                                             SymbolIcon.symbol Symbol.Search ]
                                   )
                                   ToolTip.tip "Search"
-                                  Button.isEnabled searchButtonEnabled.Current
+                                  Button.isEnabled (not isLoading.Current)
                                   Button.onClick (fun e ->
                                       let button = e.Source :?> Button
                                       let grid = button.Parent :?> Grid
@@ -717,42 +956,50 @@ type Views =
                                       let textBox =
                                           grid.Children |> Seq.filter (fun c -> c :? TextBox) |> Seq.head :?> TextBox
 
-                                      searchText.Set textBox.Text
-                                      Async.StartImmediate doSearch) ] ] ]
+                                      let trimmed = if isNull textBox.Text then "" else textBox.Text.Trim()
+                                      searchText.Set trimmed
+                                      Async.Start doSearch) ] ] ]
 
-            let getStationsListBox (source: ObservableCollection<Station>) =
+            let getStationsListBox (source: ObservableCollection<Station>, enableInfiniteScroll: bool) =
                 ListBox.create
                     [ Grid.row 1
                       ListBox.background (SolidColorBrush Colors.Transparent)
                       ListBox.dataItems source
-                      ListBox.onTemplateApplied (fun ta ->
-                          let lb = ta.Source :?> ListBox                   
-                          let scrollViewer = lb.FindDescendantOfType<ScrollViewer>() 
-                          if scrollViewer <> null then
-                              scrollViewer.ScrollChanged.Add(fun e ->
-                                let sv = e.Source :?> ScrollViewer
-                                let _offset = sv.Offset.Y                                  
-                                let _maxoffest = sv.Extent.Height - sv.Viewport.Height
-                                
-                                if _maxoffest - _offset < 50 && scrollEnabled.Current && not isLoading.Current then                                                                  
-                                    let options = getSearchOptions (Nullable.op_Implicit (uint32 items.Current.Count))
-                                    if not (String.IsNullOrEmpty options.Name) || not (String.IsNullOrEmpty options.Country) || not (String.IsNullOrEmpty options.TagList) then
-                                        isLoading.Set true  
-                                        searchButtonEnabled.Set false                                          
-                                        doSearchWithOptions options |> Async.Start)                          
-                          )
+                      if enableInfiniteScroll then
+                          ListBox.init (fun (lb: ListBox) ->
+                              let attachScroll () =
+                                  if not scrollHookedRef.Value then
+                                      let scrollViewer = lb.FindDescendantOfType<ScrollViewer>()
+                                      if scrollViewer <> null then
+                                          scrollHookedRef.Value <- true
+                                          scrollViewer.ScrollChanged.Add(fun _ ->
+                                              let _offset = scrollViewer.Offset.Y
+                                              let _maxOffset = scrollViewer.Extent.Height - scrollViewer.Viewport.Height
+
+                                              if
+                                                  _maxOffset > 0.0
+                                                  && (_maxOffset - _offset) < 80.0
+                                                  && scrollEnabledRef.Value
+                                                  && not isLoadingRef.Value
+                                              then
+                                                  fetchStationsPage (uint32 items.Current.Count, false) |> Async.Start)
+
+                              lb.Loaded.Add(fun _ -> attachScroll ())
+                              lb.TemplateApplied.Add(fun _ -> Dispatcher.UIThread.Post(attachScroll)))
                       ListBox.itemsPanel (FuncTemplate<Panel>(fun () -> WrapPanel()))
                       ListBox.onSelectedItemChanged (fun item ->
-                          match box item with
-                          | null -> None
-                          | :? Station as i -> Some i
-                          | _ -> failwith "Something went horribly wrong!"
-                          |> selectedItem.Set
+                          let nextStation =
+                              match box item with
+                              | null -> None
+                              | :? Station as i -> Some i
+                              | _ -> failwith "Something went horribly wrong!"
 
-                          if isPlaying.Current then
-                              Async.StartImmediate playStop
+                          selectedItem.Set nextStation
+
+                          if isPlayingRef.Value || isStartingPlay.Current || player.Current.IsPlaying then
+                              Async.Start playStop
                           else
-                              playEnabled.Set(true))
+                              playEnabled.Set nextStation.IsSome)
                       ListBox.itemTemplate (DataTemplateView<_>.create (fun (data: Station) -> getItem (data, 270.0)))
                       ListBox.margin 4 ]
 
@@ -766,164 +1013,170 @@ type Views =
                     item.IsFavorite <- true
                     favItems.Current.Add item
 
+                items.Current
+                |> Seq.filter (fun x -> x.Id = item.Id)
+                |> Seq.iter (fun x -> x.IsFavorite <- item.IsFavorite)
+
                 selectedItem.Set(Some item)
 
             let getAddToFavoriteBtnEnabled (item: Option<Station>) =
                 match item with
-                | Some i -> true
+                | Some _ -> true
                 | None -> false
+
+            let showStopIcon = isPlaying.Current || isStartingPlay.Current
 
             let getPlayerPanel =
                 Border.create
-                    [ Grid.row 2                      
+                    [ Grid.row 2
                       Border.padding 5.
                       Border.borderBrush "Gray"
-                      Border.borderThickness(0.0, 1.0, 0.0, 0.0)                      
-                      Border.margin 0. 
-                      Border.child (                
-                Grid.create
-                    [ 
-                      Grid.columnDefinitions "*, Auto, Auto, Auto, Auto"
-                      Grid.children
-                          [ Panel.create
-                                [ Grid.column 0
-                                  Panel.height 70
-                                  Panel.horizontalAlignment HorizontalAlignment.Left
-                                  Panel.dataContext selectedItem.Current
-                                  Panel.children
-                                      [ ContentControl.create
-                                            [ ContentControl.content selectedItem.Current
-                                              ContentControl.contentTemplate (
-                                                  DataTemplateView<_>.create (fun (data: Option<Station>) ->
-                                                      getSelectedItem data)
-                                              ) ] ] ]
+                      Border.borderThickness (0.0, 1.0, 0.0, 0.0)
+                      Border.margin 0.
+                      Border.child (
+                          Grid.create
+                              [ Grid.columnDefinitions "*, Auto, Auto, Auto, Auto"
+                                Grid.children
+                                    [ Panel.create
+                                          [ Grid.column 0
+                                            Panel.height 70
+                                            Panel.horizontalAlignment HorizontalAlignment.Left
+                                            Panel.dataContext selectedItem.Current
+                                            Panel.children
+                                                [ ContentControl.create
+                                                      [ ContentControl.content selectedItem.Current
+                                                        ContentControl.contentTemplate (
+                                                            DataTemplateView<_>.create (fun (data: Option<Station>) ->
+                                                                getSelectedItem data)
+                                                        ) ] ] ]
 
-                            Button.create
-                                [ Grid.column 1
-                                  Button.margin (4, 20, 4, 4)
-                                  ToolTip.tip (
-                                      match nowPlaying.Current with
-                                      | None -> "Search in youtube"
-                                      | Some s -> $"Search in youtube: {s}"
-                                  )
-                                  Button.onClick (fun _ -> searchInYoutube nowPlaying.Current)
-                                  Button.content (
-                                      SymbolIcon.create
-                                          [ SymbolIcon.width 24
-                                            SymbolIcon.height 24
-                                            SymbolIcon.symbol Symbol.VideoClip ]
-                                  )
-                                  Button.isEnabled (
-                                      match nowPlaying.Current with
-                                      | None -> false
-                                      | Some s -> not (String.IsNullOrWhiteSpace(s))
-                                  ) ]
-
-                            Button.create
-                                [ Grid.column 2
-                                  Button.margin (4, 20, 4, 4)
-                                  Button.isEnabled (getAddToFavoriteBtnEnabled selectedItem.Current)
-                                  Button.onClick (fun _ -> addRemoveFavorite selectedItem.Current.Value)
-                                  Button.content (
-                                      SymbolIcon.create
-                                          [ SymbolIcon.width 24
-                                            SymbolIcon.height 24
-                                            SymbolIcon.symbol Symbol.Star
+                                      Button.create
+                                          [ Grid.column 1
+                                            Button.margin (4, 20, 4, 4)
                                             ToolTip.tip (
-                                                if isOptionStationFavorite selectedItem.Current then
-                                                    "Remove from favorites"
-                                                else
-                                                    "Add to favorites"
+                                                match nowPlaying.Current with
+                                                | None -> "Search in youtube"
+                                                | Some s -> $"Search in youtube: {s}"
                                             )
-                                            SymbolIcon.iconVariant (
-                                                if isOptionStationFavorite selectedItem.Current then
-                                                    IconVariant.Filled
-                                                else
-                                                    IconVariant.Regular
+                                            Button.onClick (fun _ -> searchInYoutube nowPlaying.Current)
+                                            Button.content (
+                                                SymbolIcon.create
+                                                    [ SymbolIcon.width 24
+                                                      SymbolIcon.height 24
+                                                      SymbolIcon.symbol Symbol.VideoClip ]
+                                            )
+                                            Button.isEnabled (
+                                                match nowPlaying.Current with
+                                                | None -> false
+                                                | Some s -> not (String.IsNullOrWhiteSpace(s))
                                             ) ]
 
-                                  ) ]
-
-                            Button.create
-                                [ Grid.column 3
-                                  Button.margin (4, 20, 4, 4)
-                                  Button.tip $"{volume.Current} %%"
-                                  Button.content (
-                                      SymbolIcon.create
-                                          [ SymbolIcon.width 24
-                                            SymbolIcon.height 24
-                                            SymbolIcon.symbol Symbol.Speaker2 ]
-                                  )
-                                  Button.flyout (
-                                      Flyout.create
-                                          [ Flyout.placement PlacementMode.Top
-                                            Flyout.content (
-                                                Panel.create
-                                                    [ Panel.width 50
-                                                      Panel.height 200
-                                                      Panel.children
-                                                          [ Slider.create
-                                                                [ Slider.orientation Orientation.Vertical
-                                                                  Slider.height 200
-                                                                  Slider.minimum 0.0
-                                                                  Slider.maximum 100.0
-                                                                  Slider.tickFrequency 10.0
-                                                                  Slider.isSnapToTickEnabled true
-                                                                  Slider.value volume.Current
-                                                                  Slider.onValueChanged (fun v ->
-                                                                      volume.Set(Convert.ToInt32 v)
-                                                                      player.Current.Volume <- volume.Current)
-                                                                  Slider.tickPlacement TickPlacement.Outside ] ] ]
+                                      Button.create
+                                          [ Grid.column 2
+                                            Button.margin (4, 20, 4, 4)
+                                            Button.isEnabled (getAddToFavoriteBtnEnabled selectedItem.Current)
+                                            Button.onClick (fun _ ->
+                                                match selectedItem.Current with
+                                                | Some station -> addRemoveFavorite station
+                                                | None -> ())
+                                            Button.content (
+                                                SymbolIcon.create
+                                                    [ SymbolIcon.width 24
+                                                      SymbolIcon.height 24
+                                                      SymbolIcon.symbol Symbol.Star
+                                                      ToolTip.tip (
+                                                          if isOptionStationFavorite selectedItem.Current then
+                                                              "Remove from favorites"
+                                                          else
+                                                              "Add to favorites"
+                                                      )
+                                                      SymbolIcon.iconVariant (
+                                                          if isOptionStationFavorite selectedItem.Current then
+                                                              IconVariant.Filled
+                                                          else
+                                                              IconVariant.Regular
+                                                      ) ]
                                             ) ]
 
-                                  ) ]
+                                      Button.create
+                                          [ Grid.column 3
+                                            Button.margin (4, 20, 4, 4)
+                                            Button.tip $"{volume.Current} %%"
+                                            Button.content (
+                                                SymbolIcon.create
+                                                    [ SymbolIcon.width 24
+                                                      SymbolIcon.height 24
+                                                      SymbolIcon.symbol Symbol.Speaker2 ]
+                                            )
+                                            Button.flyout (
+                                                Flyout.create
+                                                    [ Flyout.placement PlacementMode.Top
+                                                      Flyout.content (
+                                                          Panel.create
+                                                              [ Panel.width 50
+                                                                Panel.height 200
+                                                                Panel.children
+                                                                    [ Slider.create
+                                                                          [ Slider.orientation Orientation.Vertical
+                                                                            Slider.height 200
+                                                                            Slider.minimum 0.0
+                                                                            Slider.maximum 100.0
+                                                                            Slider.tickFrequency 10.0
+                                                                            Slider.isSnapToTickEnabled true
+                                                                            Slider.value volume.Current
+                                                                            Slider.onValueChanged (fun v ->
+                                                                                volume.Set(Convert.ToInt32 v)
+                                                                                player.Current.Volume <- volume.Current)
+                                                                            Slider.tickPlacement TickPlacement.Outside ] ] ]
+                                                      ) ]
+                                            ) ]
 
-                            Button.create
-                                [ Grid.column 4
-                                  Button.margin (4, 20, 4, 4)
-                                  Button.content (
-                                      SymbolIcon.create
-                                          [ SymbolIcon.width 24
-                                            SymbolIcon.height 24
-                                            SymbolIcon.symbol (if isPlaying.Current then Symbol.Stop else Symbol.Play) ]
-                                  )
-                                  ToolTip.tip (if isPlaying.Current then "Stop" else "Play")
-                                  Button.isEnabled playEnabled.Current
-                                  Button.onClick (fun _ -> Async.StartImmediate playStop) ]
-
-                            ] ] 
-                            ) ]
+                                      Button.create
+                                          [ Grid.column 4
+                                            Button.margin (4, 20, 4, 4)
+                                            Button.content (
+                                                SymbolIcon.create
+                                                    [ SymbolIcon.width 24
+                                                      SymbolIcon.height 24
+                                                      SymbolIcon.symbol (
+                                                          if showStopIcon then Symbol.Stop else Symbol.Play
+                                                      ) ]
+                                            )
+                                            ToolTip.tip (if showStopIcon then "Stop" else "Play")
+                                            Button.isEnabled playEnabled.Current
+                                            Button.onClick (fun _ -> Async.Start playStop) ] ] ]
+                      ) ]
 
             let searchPageContent =
                 Grid.create
                     [ Grid.rowDefinitions "Auto,*"
-                      Grid.children [ getSearchPanel; getStationsListBox items.Current ] ]
+                      Grid.children [ getSearchPanel; getStationsListBox (items.Current, true) ] ]
 
-            let getTabHeader(title: string, symbol: Symbol) =
-                StackPanel.create [
-                    StackPanel.orientation Orientation.Horizontal
-                    StackPanel.spacing 8.0
-                    StackPanel.children [
-                        SymbolIcon.create [
-                            SymbolIcon.symbol symbol
-                            SymbolIcon.width 20.0
-                            SymbolIcon.height 20.0
-                            SymbolIcon.verticalAlignment VerticalAlignment.Center
-                        ]
-                        TextBlock.create [ 
-                            TextBlock.verticalAlignment VerticalAlignment.Center
-                            TextBlock.text title ]
-                    ]]                      
-                      
+            let getTabHeader (title: string, symbol: Symbol) =
+                StackPanel.create
+                    [ StackPanel.orientation Orientation.Horizontal
+                      StackPanel.spacing 8.0
+                      StackPanel.children
+                          [ SymbolIcon.create
+                                [ SymbolIcon.symbol symbol
+                                  SymbolIcon.width 20.0
+                                  SymbolIcon.height 20.0
+                                  SymbolIcon.verticalAlignment VerticalAlignment.Center ]
+                            TextBlock.create
+                                [ TextBlock.verticalAlignment VerticalAlignment.Center
+                                  TextBlock.text title ] ] ]
+
             let getTabPanel =
                 TabControl.create
                     [ Grid.row 0
                       TabControl.tabStripPlacement Dock.Top
                       TabControl.viewItems
-                          [ TabItem.create [ TabItem.header (getTabHeader ("Search", Symbol.Search)); TabItem.content searchPageContent ]
+                          [ TabItem.create
+                                [ TabItem.header (getTabHeader ("Search", Symbol.Search))
+                                  TabItem.content searchPageContent ]
                             TabItem.create
                                 [ TabItem.header (getTabHeader ("Favorites", Symbol.Star))
-                                  TabItem.content (getStationsListBox favItems.Current) ] ] ]
+                                  TabItem.content (getStationsListBox (favItems.Current, false)) ] ] ]
 
             Grid.create [ Grid.rowDefinitions "*, Auto"; Grid.children [ getTabPanel; getPlayerPanel ] ])
 
@@ -939,12 +1192,12 @@ type MainWindow() as this =
             style.Setters.Add(Setter(ListBoxItem.BorderBrushProperty, Brushes.Gray))
             style.Setters.Add(Setter(ListBoxItem.BorderThicknessProperty, Thickness 1.0))
             style.Setters.Add(Setter(ListBoxItem.MarginProperty, Thickness 2.0))
-            style :> IStyle       
+            style :> IStyle
 
         base.Title <- "Radio Browser"
         base.Width <- 780.0
         base.Height <- 575.0
-        base.Icon <- new WindowIcon(new Bitmap(Path.Combine(__SOURCE_DIRECTORY__, "img/Fsharp_logo.png")))
+        base.Icon <- EmbeddedAssets.createWindowIcon()
         base.Styles.Add getListBoxItemStyle
         this.Content <- Views.main ()
 
@@ -956,7 +1209,6 @@ type App() =
         this.RequestedThemeVariant <- ThemeVariant.Dark
 
     override this.OnFrameworkInitializationCompleted() =
-
         match this.ApplicationLifetime with
         | :? ApplicationLifetimes.IClassicDesktopStyleApplicationLifetime as desktop ->
             desktop.MainWindow <- MainWindow()

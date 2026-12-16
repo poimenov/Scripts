@@ -23,12 +23,16 @@ code.page=65001
 character.set=204
 ```
 
-### Подключение скрипта лексеров
+### Подключение Lua-скрипта лексеров и разрешение лексеров
 В SciTE параметр `ext.lua.startup.script` принимает один файл, поэтому оба лексера объединены в `scite_lexers.lua` и маршрутизируются через `styler.language`:
+С версии SciTE 5.6.4 (включая 5.6.6-1 в Ubuntu 26.10) скриптовые лексеры по умолчанию заблокированы ради безопасности и OnStyle(styler) не запускается. Включите их явным флагом:
 
 ```properties
 ext.lua.startup.script=\$(SciteUserHome)/scite_lexers.lua
+allow.script.lexer=1
 ```
+
+Используйте код с осторожностью.
 
 ### Подсветка и команды для Razor (`.cshtml`, `.razor`)
 
